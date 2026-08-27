@@ -163,6 +163,53 @@ def test_background_job_tracks_progress_and_result(tmp_path: Path, monkeypatch):
     assert "Open PDF" in web.job_result(job_id)
 
 
+def test_successful_fetch_adds_vancouver_reference_to_library(tmp_path: Path, monkeypatch):
+    class FakeClient:
+        def fetch(self, identifier, output, use_institution, progress):
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(b"%PDF-1.4\n")
+            return FetchResult(
+                doi="10.1234/example", ok=True, path=output, route="unpaywall", layer="open_access", bytes=9,
+                metadata={"zotero": {
+                    "title": "A study of things", "publicationTitle": "Journal of Examples", "date": "2024",
+                    "volume": "5", "issue": "2", "pages": "10-20", "DOI": "10.1234/example",
+                    "creators": [{"creatorType": "author", "firstName": "Ada", "lastName": "Lovelace"}],
+                }},
+            )
+
+    monkeypatch.setattr(web, "DOI2PDF", lambda settings: FakeClient())
+    monkeypatch.setattr(web, "_settings", lambda: web.Settings(contact_email="a@example.org", setup_complete=True, download_dir=tmp_path))
+    with web._JOB_LOCK:
+        web._JOBS.clear()
+    job_id = web._new_job("10.1234/example")
+    web._run_fetch_job(job_id, {"identifier": "10.1234/example", "output_dir": str(tmp_path)})
+
+    library = web.library_page()
+    assert "References (1)" in library
+    assert "Lovelace A. A study of things. Journal of Examples. 2024;5(2):10-20. doi:10.1234/example" in library
+    assert "View library" in web.job_result(job_id)
+
+    text = web.library_text().body.decode("utf-8")
+    assert text == "1. Lovelace A. A study of things. Journal of Examples. 2024;5(2):10-20. doi:10.1234/example\n"
+
+    class ForgetRequest:
+        async def body(self):
+            path = web.LibraryStore(web._library_path(web._settings())).list()[0]["path"]
+            return urllib.parse.urlencode({"path": path}).encode()
+
+    response = asyncio.run(web.forget_library_entry(ForgetRequest()))
+    assert isinstance(response, RedirectResponse)
+    assert web.LibraryStore(web._library_path(web._settings())).list() == []
+
+
+def test_library_page_is_empty_by_default(monkeypatch, tmp_path):
+    monkeypatch.setattr(web, "_settings", lambda: web.Settings(download_dir=tmp_path))
+    page = web.library_page()
+    assert "References (0)" in page
+    assert "adds its reference here automatically" in page
+    assert "Copy all as text" not in page
+
+
 def test_activity_and_progress_pages_are_live_console_views():
     with web._JOB_LOCK:
         web._JOBS.clear()

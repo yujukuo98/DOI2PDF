@@ -14,7 +14,7 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 
 from . import __version__
 from .acceptance import corpus
@@ -23,6 +23,7 @@ from .config import Settings
 from .capabilities import browser_capabilities
 from .naming import build_pdf_path
 from .learned_rules import RuleStore
+from .library import LibraryStore, vancouver_citation
 from .library_detect import detect_library_link
 from .pipeline import DOI2PDF
 from .publisher_routes import ROUTES
@@ -153,7 +154,8 @@ details{{margin-top:10px}} select{{width:100%;padding:8px;border:1px solid #aebd
 #working{{display:none;position:fixed;inset:0;background:#f6f8faf2;z-index:9;align-items:center;justify-content:center;text-align:center;padding:20px}} #working.show{{display:flex}} .spinner{{width:40px;height:40px;border:5px solid #dbe7f0;border-top-color:var(--blue);border-radius:50%;animation:spin 1s linear infinite;margin:0 auto 14px}} @keyframes spin{{to{{transform:rotate(360deg)}}}}
 .progress-track{{height:12px;background:#e1e8ee;border-radius:999px;overflow:hidden}} .progress-bar{{height:100%;width:0;background:var(--blue);transition:width .35s ease}}
 .log{{list-style:none;padding:0;margin:0;max-height:320px;overflow:auto}} .log li{{padding:6px 0;border-bottom:1px solid var(--line);font-family:ui-monospace,Consolas,monospace;font-size:.82rem}} .pill{{display:inline-block;padding:2px 8px;border-radius:999px;background:var(--pale);font-size:.76rem}}
-</style></head><body><main><nav><a href="/">Fetch</a><a href="/acceptance">Acceptance</a><a href="/routes">Routes</a><a href="/rules">Learned rules</a><a href="/activity">Activity</a><a href="/configure">Settings</a><a href="/health">Health</a></nav>{body}</main></body></html>"""
+.cite-list{{list-style:decimal;padding-left:22px;margin:0}} .cite-list li{{padding:8px 0;border-bottom:1px solid var(--line)}} .cite-list li:last-child{{border-bottom:0}}
+</style></head><body><main><nav><a href="/">Fetch</a><a href="/library">Library</a><a href="/acceptance">Acceptance</a><a href="/routes">Routes</a><a href="/rules">Learned rules</a><a href="/activity">Activity</a><a href="/configure">Settings</a><a href="/health">Health</a></nav>{body}</main></body></html>"""
 
 
 def _settings() -> Settings:
@@ -229,6 +231,12 @@ def _resolve_output_dir(raw: str, settings: Settings) -> Path:
     if requested == root or requested.is_relative_to(root):
         return requested
     raise ValueError("Save folder must be inside the configured download folder.")
+
+
+def _library_path(settings: Settings) -> Path:
+    # One list per install, at the configured default download folder, so it
+    # stays a single place regardless of which subfolder a given fetch used.
+    return Path(settings.download_dir).expanduser().resolve() / "library.json"
 
 
 def _register_file(path: Path) -> str:
@@ -408,7 +416,8 @@ def _run_fetch_job(job_id: str, form: dict[str, str]) -> None:
     provisional = output_dir / f".{job_id}.download.pdf"
     _job_event(job_id, {"percent": 2, "stage": "starting", "message": "Starting retrieval"}, state="running")
     try:
-        client = DOI2PDF(_settings())
+        settings = _settings()
+        client = DOI2PDF(settings)
         result = client.fetch(identifier, provisional, use_institution, progress=lambda event: _job_event(job_id, event))
         if result.ok:
             final_path = build_pdf_path(
@@ -420,6 +429,10 @@ def _run_fetch_job(job_id: str, form: dict[str, str]) -> None:
             provisional.replace(final_path)
             result.path = final_path
             file_token = _register_file(final_path)
+            try:
+                LibraryStore(_library_path(settings)).add(path=final_path, doi=result.doi, metadata=result.metadata.get("zotero") or {})
+            except OSError:
+                pass  # Best-effort: the retrieval already succeeded; the reference list is a convenience.
         else:
             file_token = None
         with _JOB_LOCK:
@@ -484,7 +497,7 @@ def _render_result(job: dict[str, Any]) -> str:
         for attempt in result.attempts
     )
     if result.ok:
-        summary = f'<p class="ok">PDF retrieved successfully.</p><p><strong>Saved as:</strong> <code>{html.escape(result.path.name)}</code></p><p><strong>Route:</strong> {html.escape(str(result.layer))} / {html.escape(str(result.route))} · {result.bytes:,} bytes</p><p><a class="button success" target="_blank" href="/files/{file_token}">Open PDF</a> <a class="button secondary" href="/files/{file_token}?download=1">Download a copy</a></p><p class="muted">Local folder: {html.escape(str(result.path.resolve().parent))}</p>'
+        summary = f'<p class="ok">PDF retrieved successfully.</p><p><strong>Saved as:</strong> <code>{html.escape(result.path.name)}</code></p><p><strong>Route:</strong> {html.escape(str(result.layer))} / {html.escape(str(result.route))} · {result.bytes:,} bytes</p><p><a class="button success" target="_blank" href="/files/{file_token}">Open PDF</a> <a class="button secondary" href="/files/{file_token}?download=1">Download a copy</a> <a class="button secondary" href="/library">View library</a></p><p class="muted">Local folder: {html.escape(str(result.path.resolve().parent))}</p>'
     else:
         resolver = f'<p><a class="button secondary" target="_blank" href="{html.escape(result.resolver_url, quote=True)}">Open library resolver</a></p>' if result.resolver_url else ""
         summary = '<p class="bad">No automatic route produced a verified PDF.</p>' + resolver
@@ -598,6 +611,53 @@ async def forget_learned_rules(request: Request):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return RedirectResponse("/rules", status_code=303)
+
+
+def _library_rows(entries: list[dict[str, Any]]) -> str:
+    rows = []
+    for index, entry in enumerate(entries, start=1):
+        citation = vancouver_citation(entry)
+        path = Path(entry.get("path", ""))
+        if path.is_file():
+            link = f'<a href="/files/{_register_file(path)}">Open PDF</a>'
+        else:
+            link = '<span class="muted">PDF no longer at this path</span>'
+        rows.append(
+            f'<li><p>{html.escape(citation)}</p><p class="muted">{link} · '
+            f'<form method="post" action="/library/forget" style="display:inline">'
+            f'<input type="hidden" name="path" value="{html.escape(str(path), quote=True)}">'
+            '<button class="secondary" type="submit">Remove from list</button></form></p></li>'
+        )
+    return "".join(rows)
+
+
+@app.get("/library", response_class=HTMLResponse)
+def library_page() -> str:
+    entries = LibraryStore(_library_path(_settings())).list()
+    citations = [vancouver_citation(entry) for entry in entries]
+    plain_text = "\n".join(f"{index}. {citation}" for index, citation in enumerate(citations, start=1))
+    empty = '<p class="muted">No papers retrieved yet. A successful <a href="/">Fetch</a> adds its reference here automatically.</p>' if not entries else ""
+    actions = "" if not entries else '<button id="copy-all" class="secondary" type="button">Copy all as text</button> <a class="button secondary" href="/library.txt">Download .txt</a>'
+    return _layout("Library", f"""
+<h1>Library</h1><p class="muted">A Vancouver/ICMJE-style reference list built from each retrieved paper's own bibliographic metadata. Journal names are used as supplied, not converted to NLM abbreviations — check formatting before submission.</p>
+<section class="card"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"><h2>References ({len(entries)})</h2><div>{actions}</div></div>{empty}<ol class="cite-list">{_library_rows(entries)}</ol></section>
+<textarea id="citations-raw" hidden>{html.escape(plain_text)}</textarea>
+<script>document.getElementById('copy-all')?.addEventListener('click',async()=>{{const btn=document.getElementById('copy-all');const original=btn.textContent;try{{await navigator.clipboard.writeText(document.getElementById('citations-raw').value);btn.textContent='Copied';}}catch(e){{btn.textContent='Copy failed';}}setTimeout(()=>btn.textContent=original,1200);}});</script>""")
+
+
+@app.get("/library.txt")
+def library_text() -> PlainTextResponse:
+    entries = LibraryStore(_library_path(_settings())).list()
+    lines = [f"{index}. {vancouver_citation(entry)}" for index, entry in enumerate(entries, start=1)]
+    body = "\n".join(lines) + ("\n" if lines else "")
+    return PlainTextResponse(body, headers={"Content-Disposition": 'attachment; filename="doi2pdf-library.txt"'})
+
+
+@app.post("/library/forget")
+async def forget_library_entry(request: Request):
+    path = _parse_body(await request.body()).get("path", "")
+    LibraryStore(_library_path(_settings())).remove(path)
+    return RedirectResponse("/library", status_code=303)
 
 
 @app.get("/configure", response_class=HTMLResponse)

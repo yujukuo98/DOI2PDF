@@ -101,6 +101,10 @@ The local-only console provides five operational views:
 - **Routes** displays all 23 publisher prefixes and sanitized local success/failure counts.
 - **Learned rules** shows publisher selectors learned only after a validated PDF download and
   lets the user forget a host without exposing signed URLs or session data.
+- **Library** lists every PDF a Fetch has saved, one Vancouver/ICMJE-style reference per paper,
+  built from the paper's own bibliographic metadata (author, year, journal, volume/issue/pages
+  where the source supplied them, and DOI). It can be copied as text or downloaded as
+  `doi2pdf-library.txt`, and any entry can be removed from the list without deleting its PDF.
 
 Activity logs stay in memory and reset when the server restarts. They omit candidate URLs,
 request headers, cookies, local output paths, and API keys. At most two web retrieval jobs run
